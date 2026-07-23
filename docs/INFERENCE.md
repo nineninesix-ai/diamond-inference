@@ -81,11 +81,26 @@ visibly failed is what makes it a win. Disable with `--no_recover_collapse`.
 ## Speed
 
 Decoding is serial by nature: 86 frames per second of audio, each walking nine
-codebooks. Expect roughly **10-15× slower than realtime on a mid-range GPU**.
-This is offline restoration and dataset cleansing — not a live filter.
+codebooks. This is offline restoration and dataset cleansing — not a live filter.
 
-`--max_batch` (default 4) decodes several chunks in parallel and is your main
-lever; raise it if the GPU has headroom, lower it on out-of-memory.
+The single-file eager path is roughly **10-15× slower than realtime on a mid-range
+GPU**, but that number is dominated by CUDA kernel-launch overhead, not compute,
+and two levers cut it hard (both keep the decode output token-for-token identical
+— see the throughput table in the [README](../README.md)):
+
+- **`--max_batch`** decodes several chunks in parallel. The per-step cost is flat
+  in batch size, so this is nearly free throughput — raise it while the GPU has
+  headroom, lower it on out-of-memory. For **many** clips, batch across them:
+  `restore_many` / `scripts/restore_dataset.py --clip_batch N` pool chunks from
+  different clips so the batch actually fills.
+- **`--compile`** captures the per-frame step into a CUDA graph, collapsing the
+  ~1000 kernel launches per frame. ~7.6× on the bare decode loop; one-time ~60 s
+  compile amortized over the run. Opt-in; greedy + repetition-penalty only, with
+  automatic eager fallback for sampling and over-long chunks.
+
+With both, a batched RTX 3090 run reaches roughly realtime (~53 min of audio per
+GPU-hour), at which point the encoder and DAC decoder — not the AR loop — are the
+bottleneck.
 
 ## Limits worth knowing
 

@@ -83,7 +83,28 @@ import soundfile as sf
 wav, sr = sf.read("degraded.wav")
 restored, out_sr = model.restore(wav, sr)
 sf.write("restored.wav", restored, out_sr)
+
+# many clips at once — chunks batch ACROSS clips, several times the throughput:
+outs = model.restore_many([(wav_a, sr_a), (wav_b, sr_b), ...], max_batch=16)
 ```
+
+## Restoring a whole dataset
+
+`scripts/restore_dataset.py` restores an entire Hugging Face audio dataset,
+writing one 44.1 kHz wav per clip plus a `manifest.jsonl` of per-clip timings,
+and prints a throughput summary at the end:
+
+```bash
+python scripts/restore_dataset.py <hf-dataset-id> \
+    --split train --out_dir data/restored \
+    --clip_batch 24 --max_batch 24 --compile
+```
+
+- `--clip_batch N` pools chunks from N clips into each GPU batch — this is what
+  fills the batch, since no single short clip has enough same-length chunks to.
+- `--compile` CUDA-graph-compiles the decode loop (see below). One-time ~60 s
+  compile, then it stays hot for the rest of the run.
+- Gated/private datasets need `huggingface-cli login` or `HF_TOKEN` in the env.
 
 ## CLI options
 
@@ -99,6 +120,8 @@ diamond-restore INPUT OUTPUT [options]
   --rep_penalty 1.3      repetition penalty on all codebooks (breaks AR loops)
   --rep_window 96        frames the penalty looks back over
   --max_batch 4          equal-length chunks per GPU batch (lower if OOM)
+  --compile              CUDA-graph the AR decode loop — bit-exact, ~7x on the
+                         decode; one-time ~60s compile (worth it for many/long files)
   --seed N               reproducible decoding
   --no_normalize         skip peak-normalization to 0.99
   --no_trim_leadin       keep the non-speech lead-in (default: trim + pad back)
@@ -121,6 +144,41 @@ make infer         # restore a file  │ INPUT=in.mp3 [OUTPUT=out.wav] [CKPT=pat
 make check-env     # Python / GPU / checkpoint status
 make clean         # remove build artifacts
 ```
+
+## Throughput (recent work)
+
+Diamond's decoder is autoregressive, but its inference cost was dominated by
+**CUDA kernel-launch overhead, not compute** — one decode step took the same wall
+time at batch 1 as at batch 32, and the GPU sat around 20% utilized. Two changes
+close that gap, both **preserving the model output** (token-for-token identical
+decode; the only residual difference is inaudible DAC-decoder float noise at
+about −68 dBFS):
+
+1. **Cross-clip chunk batching** (`restore_many`, the dataset script). Chunks are
+   independent, so pooling them from many clips into shared equal-length batches
+   fills the GPU that a single short clip cannot. ~2.3× on its own.
+
+2. **Compiled CUDA-graph decode** (`--compile`, `compile=True`). The per-frame
+   step runs on pre-allocated static KV buffers and is captured with
+   `torch.compile(mode="reduce-overhead")`, collapsing the ~1000 kernel launches
+   per frame into one replayable graph. The bare decode loop gets **~7.6×**; a
+   single ~60 s compile is reused for every chunk length in the run.
+
+Measured on an RTX 3090 (batched, `rep_penalty 1.3`):
+
+| configuration            | speed vs realtime | audio per GPU-hour |
+|--------------------------|-------------------|--------------------|
+| original (per-clip)      | ~7.8× slower      | ~8 min             |
+| + cross-clip batching    | ~3.4× slower      | ~18 min            |
+| + compiled decode        | **~1.1× slower**  | **~53 min**        |
+
+Now that the AR loop is near-realtime, the remaining cost is the non-decode work
+(encoder, DAC decoder, mel, resampling) — the next place to look for speed.
+`--compile` is opt-in: it only pays off across many or long files, and only serves
+the default greedy + repetition-penalty configuration (the sampling-based collapse
+recovery and any chunk longer than the compiled window fall back to eager
+automatically). See **[docs/INFERENCE.md](docs/INFERENCE.md)** for the decode
+internals.
 
 ## Related Repositories
 
